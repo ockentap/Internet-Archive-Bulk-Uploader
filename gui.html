@@ -1,0 +1,486 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Internet Archive Bulk Uploader</title>
+<style>
+  :root {
+    --bg: #f4f6fb; --card: #ffffff; --ink: #1b2430; --muted: #5b6b82;
+    --line: #d9e0ec; --accent: #1d5fd0; --accent-dark: #154ba6;
+    --ok: #0f7a3d; --ok-bg: #e6f6ec; --warn: #a61b1b; --warn-bg: #fdeaea;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 0 16px 48px; background: var(--bg); color: var(--ink);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    line-height: 1.45;
+  }
+  header { max-width: 880px; margin: 0 auto; padding: 24px 0 12px; display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
+  h1 { font-size: 1.5rem; margin: 0 0 4px; }
+  .sub { margin: 0; color: var(--muted); font-size: .95rem; }
+  main { max-width: 880px; margin: 0 auto; display: grid; gap: 16px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 20px 22px; box-shadow: 0 1px 2px rgba(20,30,50,.04); }
+  h2 { font-size: 1.05rem; margin: 0 0 12px; }
+  label { display: block; margin: 10px 0; font-size: .92rem; color: var(--muted); }
+  label > input[type=text], label > input[type=email], label > input[type=password], label > textarea, label > select, input[type=text], input[type=email], input[type=password], textarea, select {
+    display: block; width: 100%; margin-top: 5px; padding: 9px 11px; border: 1px solid var(--line);
+    border-radius: 8px; font-size: 1rem; color: var(--ink); background: #fff;
+  }
+  textarea { resize: vertical; font-family: inherit; }
+  input:focus, textarea:focus, select:focus { outline: 2px solid rgba(29,95,208,.25); border-color: var(--accent); }
+  .row { display: flex; flex-wrap: wrap; gap: 16px; align-items: center; margin: 12px 0; }
+  .row > label { margin: 0; }
+  .row > label input, .row > label select { width: auto; }
+  label.check { display: flex; align-items: center; gap: 8px; color: var(--ink); }
+  label.check input { width: auto; margin: 0; }
+  button, .button {
+    display: inline-block; border: 1px solid var(--line); background: #fff; color: var(--ink);
+    padding: 9px 16px; border-radius: 8px; font-size: .95rem; cursor: pointer; text-decoration: none;
+  }
+  button:hover, .button:hover { border-color: #b9c5d8; }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; padding: 11px 22px; }
+  button.primary:hover:not(:disabled) { background: var(--accent-dark); }
+  button.ghost { background: transparent; }
+  .hint { color: var(--muted); font-size: .85rem; margin: 6px 0; }
+  .msg { min-height: 1.2em; margin: 8px 0 0; font-size: .9rem; }
+  .msg.error { color: var(--warn); }
+  .msg.success { color: var(--ok); }
+  code { font-family: var(--mono); font-size: .85em; background: #eef2f9; padding: 1px 4px; border-radius: 4px; }
+  .ok-box { background: var(--ok-bg); color: var(--ok); border-radius: 8px; padding: 10px 14px; margin-bottom: 10px; font-weight: 500; }
+  .hidden { display: none !important; }
+  details { margin: 12px 0; border-top: 1px solid var(--line); padding-top: 10px; }
+  summary { cursor: pointer; color: var(--accent); font-size: .92rem; }
+  #filePick { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin: 10px 0; }
+  .statusrow { display: flex; justify-content: space-between; font-size: .9rem; color: var(--muted); margin-bottom: 6px; }
+  .bar { height: 12px; background: #e6ebf4; border-radius: 99px; overflow: hidden; }
+  .bar > div { height: 100%; width: 0; background: var(--accent); border-radius: 99px; transition: width .25s ease; }
+  .bar.upload > div { background: #0f7a3d; }
+  #resultBox { margin: 12px 0; padding: 12px 14px; border-radius: 8px; font-weight: 500; }
+  #resultBox.ok { background: var(--ok-bg); color: var(--ok); }
+  #resultBox.bad { background: var(--warn-bg); color: var(--warn); }
+  #log {
+    background: #111827; color: #e5e7eb; font-family: var(--mono); font-size: .8rem; line-height: 1.45;
+    padding: 12px 14px; border-radius: 8px; max-height: 280px; overflow: auto; white-space: pre-wrap;
+    word-break: break-word; margin: 12px 0;
+  }
+  #serverDown { background: var(--warn-bg); color: var(--warn); padding: 10px 14px; border-radius: 8px; margin-bottom: 16px; }
+  @media (max-width: 560px) { header { flex-direction: column; } }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>📦 Internet Archive Bulk Uploader</h1>
+    <p class="sub">Upload a folder to archive.org — pick files, sign in, done.</p>
+  </div>
+  <button id="quitBtn" class="ghost" title="Stop the local server and close">Quit</button>
+</header>
+
+<main>
+  <div id="serverDown" class="hidden">The local uploader stopped. You can close this tab.</div>
+
+  <section class="card" id="authCard">
+    <h2>1 · Sign in to archive.org</h2>
+    <div id="signedIn" class="ok-box hidden"></div>
+    <form id="loginForm">
+      <label>Archive.org email address
+        <input id="email" type="email" autocomplete="username" required>
+      </label>
+      <label>Password
+        <input id="password" type="password" autocomplete="current-password" required>
+      </label>
+      <button id="loginBtn" type="submit" class="primary">Sign in</button>
+      <p id="loginMsg" class="msg"></p>
+    </form>
+    <p class="hint">Saved locally in <code>ia.ini</code> (the same config the <code>ia</code> CLI uses).
+      The password is sent only to this local page's server, is never stored in your browser,
+      and never appears on a command line or in the log.</p>
+  </section>
+
+  <section class="card" id="uploadCard">
+    <h2>2 · Item and folder</h2>
+    <label>Archive.org identifier
+      <input id="identifier" type="text" placeholder="my-item-2026" list="savedIds" autocomplete="off" spellcheck="false">
+      <datalist id="savedIds"></datalist>
+    </label>
+    <p id="idHint" class="hint">5–101 characters: letters, numbers, <code>_ . -</code>.
+      The public item will live at <code>archive.org/details/&lt;identifier&gt;</code>.</p>
+
+    <div class="row">
+      <label>Upload workers
+        <select id="workers">
+          <option value="1">1 (default)</option>
+          <option value="2">2</option>
+          <option value="3">3</option>
+          <option value="4">4</option>
+          <option value="5">5</option>
+        </select>
+      </label>
+      <label class="check"><input id="force" type="checkbox"> Force re-upload all files</label>
+    </div>
+
+    <details id="metaDetails">
+      <summary>Optional details (title, description, creator…)</summary>
+      <label>Title <input id="metaTitle" type="text"></label>
+      <label>Creator <input id="metaCreator" type="text"></label>
+      <label>Date <input id="metaDate" type="text" placeholder="YYYY-MM-DD"></label>
+      <label>Subject <input id="metaSubject" type="text" placeholder="comma, separated"></label>
+      <label>Language <input id="metaLanguage" type="text" placeholder="eng"></label>
+      <label>Description <textarea id="metaDescription" rows="3"></textarea></label>
+    </details>
+
+    <h2>3 · Pick your folder</h2>
+    <div id="filePick">
+      <input id="folderInput" type="file" webkitdirectory directory multiple hidden>
+      <button id="pickBtn" type="button">📁 Choose folder…</button>
+      <span id="fileInfo" class="hint">No folder selected yet.</span>
+    </div>
+
+    <button id="startBtn" class="primary" disabled>Start upload</button>
+    <p id="startMsg" class="msg"></p>
+  </section>
+
+  <section class="card hidden" id="progressCard">
+    <h2>Upload progress</h2>
+    <div class="statusrow"><span id="phase">Preparing…</span><span id="pct">0%</span></div>
+    <div class="bar" id="barWrap"><div id="barFill"></div></div>
+    <p id="progressMsg" class="hint"></p>
+    <div id="resultBox" class="hidden"></div>
+    <pre id="log"></pre>
+    <div class="row">
+      <button id="cancelBtn" class="ghost hidden">Stop upload</button>
+      <button id="retryBtn" class="hidden">Upload again</button>
+      <a id="itemLink" class="button hidden" target="_blank" rel="noopener">Open item on archive.org ↗</a>
+    </div>
+  </section>
+</main>
+
+<script>
+(function () {
+  "use strict";
+  const token = new URLSearchParams(location.search).get("token") || "";
+  const $ = (id) => document.getElementById(id);
+
+  let state = null;
+  let logCursor = 0;
+  let logLines = [];
+  let selectedFiles = [];   // [{file, rel}]
+  let folderName = "";
+  let staging = false;
+  let lastJobRunning = false;
+  let pollTimer = null;
+
+  const api = (path, opts) => {
+    opts = opts || {};
+    const headers = Object.assign({ "X-Gui-Token": token }, opts.headers || {});
+    if (opts.json !== undefined) {
+      headers["Content-Type"] = "application/json";
+      opts.body = JSON.stringify(opts.json);
+    }
+    opts.headers = headers;
+    return fetch(path, opts).then(async (r) => {
+      let data = {};
+      try { data = await r.json(); } catch (e) { data = { ok: false, error: "Bad response (" + r.status + ")" }; }
+      if (!r.ok) throw new Error(data.error || ("HTTP " + r.status));
+      return data;
+    });
+  };
+
+  const fmtBytes = (n) => {
+    if (!n && n !== 0) return "";
+    const units = ["B", "KB", "MB", "GB", "TB"];
+    let i = 0;
+    while (n >= 1024 && i < units.length - 1) { n /= 1024; i++; }
+    return (i === 0 ? n : n.toFixed(1)) + " " + units[i];
+  };
+
+  const validId = (s) => /^[A-Za-z0-9_.-]{5,101}$/.test(s);
+
+  function addLogLine(line) {
+    logLines.push(line);
+    if (logLines.length > 2500) logLines = logLines.slice(-2000);
+    const box = $("log");
+    box.textContent = logLines.join("\n");
+    box.scrollTop = box.scrollHeight;
+  }
+
+  function setMsg(el, text, cls) {
+    el.textContent = text || "";
+    el.className = "msg" + (cls ? " " + cls : "");
+  }
+
+  function refreshControls() {
+    const signedIn = !!(state && state.signed_in);
+    $("uploadCard").classList.toggle("hidden", false);
+    $("signedIn").classList.toggle("hidden", !signedIn);
+    $("loginForm").classList.toggle("hidden", signedIn);
+    if (signedIn) {
+      $("signedIn").textContent = "✅ Signed in to archive.org" + (state.account ? " as " + state.account : "");
+    }
+    const id = $("identifier").value.trim();
+    const idOk = validId(id);
+    $("idHint").classList.toggle("hidden", !id || idOk);
+    const running = !!(state && state.job && state.job.running);
+    const canStart = signedIn && idOk && selectedFiles.length > 0 && !staging && !running;
+    $("startBtn").disabled = !canStart;
+    if (!signedIn) setMsg($("startMsg"), "Sign in above to enable uploading.", "");
+    else if (!selectedFiles.length) setMsg($("startMsg"), "", "");
+    else if (!idOk) setMsg($("startMsg"), id.trim() ? "Identifier must be 5–101 characters: letters, numbers, _ . -" : "Enter an identifier for the archive.org item.", "error");
+    else setMsg($("startMsg"), "", "");
+  }
+
+  function renderJob(job) {
+    if (!job) return;
+    const card = $("progressCard");
+    const active = job.running || staging || job.phase !== "idle";
+    card.classList.toggle("hidden", !active);
+    if (!active) return;
+
+    if (!staging) {
+      $("phase").textContent = ({
+        idle: "Idle", starting: "Starting…", upload: "Uploading", indexing: "Waiting for archive.org to index files…",
+        verify: "Verifying files", done: "Done", failed: "Finished with problems"
+      })[job.phase] || job.phase;
+      const pct = Math.max(0, Math.min(100, Math.round((job.progress || 0) * 100)));
+      $("pct").textContent = pct + "%";
+      $("barFill").style.width = pct + "%";
+      $("barWrap").classList.toggle("upload", job.phase === "upload");
+      let msg = job.message || "";
+      if (job.files_total) msg = (msg ? msg + " — " : "") + job.files_done + " / " + job.files_total + " files";
+      $("progressMsg").textContent = msg;
+      $("cancelBtn").classList.toggle("hidden", !job.running);
+
+      const done = !job.running && (job.phase === "done" || job.phase === "failed");
+      $("resultBox").classList.toggle("hidden", !done);
+      if (done) {
+        if (job.success) {
+          $("resultBox").className = "ok";
+          $("resultBox").textContent = "✅ Upload complete — every file was verified on archive.org.";
+        } else {
+          $("resultBox").className = "bad";
+          $("resultBox").textContent = "⚠️ Finished with problems — read the log below for the files that failed.";
+        }
+        const link = $("itemLink");
+        if (job.identifier) {
+          link.href = "https://archive.org/details/" + encodeURIComponent(job.identifier);
+          link.classList.remove("hidden");
+        }
+      } else {
+        $("resultBox").classList.add("hidden");
+        $("itemLink").classList.add("hidden");
+      }
+      $("retryBtn").classList.toggle("hidden", !(done && selectedFiles.length > 0));
+    }
+  }
+
+  function applyState(data) {
+    state = data;
+    $("savedIds").innerHTML = "";
+    (data.saved_identifiers || []).forEach((id) => {
+      const opt = document.createElement("option");
+      opt.value = id;
+      $("savedIds").appendChild(opt);
+    });
+    if (data.max_workers) {
+      const sel = $("workers");
+      if (sel.options.length !== data.max_workers) {
+        sel.innerHTML = "";
+        for (let i = 1; i <= data.max_workers; i++) {
+          const o = document.createElement("option");
+          o.value = String(i);
+          o.textContent = i === 1 ? "1 (default)" : String(i);
+          sel.appendChild(o);
+        }
+        sel.value = String(data.default_workers || 1);
+      }
+    }
+    (data.log || []).forEach(addLogLine);
+    if (typeof data.log_next === "number") logCursor = data.log_next;
+    renderJob(data.job);
+    refreshControls();
+  }
+
+  function poll() {
+    if (!token) return;
+    api("/api/state?since=" + logCursor)
+      .then((data) => {
+        const wasRunning = lastJobRunning;
+        lastJobRunning = !!(data.job && data.job.running);
+        $("serverDown").classList.add("hidden");
+        applyState(data);
+        if (wasRunning && !lastJobRunning) refreshControls();
+      })
+      .catch(() => {
+        $("serverDown").classList.remove("hidden");
+        return;
+      })
+      .finally(() => { pollTimer = setTimeout(poll, 700); });
+  }
+
+  $("loginForm").addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    const email = $("email").value.trim();
+    const password = $("password").value;
+    if (!email || !password) return;
+    const btn = $("loginBtn");
+    btn.disabled = true;
+    setMsg($("loginMsg"), "Signing in…", "");
+    api("/api/login", { method: "POST", json: { email, password } })
+      .then((res) => {
+        if (res.ok) setMsg($("loginMsg"), "✅ Signed in — login saved.", "success");
+        else setMsg($("loginMsg"), res.message || "Sign-in failed.", "error");
+      })
+      .catch((e) => setMsg($("loginMsg"), "Sign-in failed: " + e.message, "error"))
+      .finally(() => {
+        $("password").value = "";
+        btn.disabled = false;
+        pollOnce();
+      });
+  });
+
+  function pollOnce() {
+    api("/api/state?since=" + logCursor).then(applyState).catch(() => {});
+  }
+
+  $("identifier").addEventListener("input", refreshControls);
+
+  $("pickBtn").addEventListener("click", () => $("folderInput").click());
+  $("folderInput").addEventListener("change", () => {
+    const files = Array.from($("folderInput").files || []);
+    selectedFiles = files.map((f) => {
+      const parts = (f.webkitRelativePath || f.name).split("/");
+      folderName = parts.length > 1 ? parts[0] : "";
+      return { file: f, rel: parts.slice(1).join("/") || f.name };
+    }).filter((x) => x.rel && !x.rel.endsWith("/"));
+    const total = selectedFiles.reduce((a, x) => a + x.file.size, 0);
+    $("fileInfo").textContent = selectedFiles.length
+      ? "📁 " + (folderName || "folder") + " — " + selectedFiles.length + " file" + (selectedFiles.length === 1 ? "" : "s") + " (" + fmtBytes(total) + ")"
+      : "No folder selected yet.";
+    refreshControls();
+  });
+
+  function stageFile(item, identifier, index, total, bytesSoFar, totalBytes) {
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      const url = "/api/stage?identifier=" + encodeURIComponent(identifier) + "&path=" + encodeURIComponent(item.rel);
+      xhr.open("POST", url);
+      xhr.setRequestHeader("X-Gui-Token", token);
+      xhr.upload.onprogress = (e) => {
+        const sent = bytesSoFar + (e.loaded || 0);
+        const pct = totalBytes ? Math.round((sent / totalBytes) * 100) : 0;
+        $("phase").textContent = "Copying files to the local uploader… (" + index + "/" + total + ")";
+        $("pct").textContent = pct + "%";
+        $("barFill").style.width = pct + "%";
+        $("progressMsg").textContent = item.rel + " — " + fmtBytes(e.loaded || 0) + " / " + fmtBytes(item.file.size);
+      };
+      xhr.onload = () => {
+        let data = {};
+        try { data = JSON.parse(xhr.responseText || "{}"); } catch (e) {}
+        if (xhr.status === 200 && data.ok) resolve();
+        else reject(new Error(data.error || ("Upload failed (HTTP " + xhr.status + ")")));
+      };
+      xhr.onerror = () => reject(new Error("Could not reach the local uploader"));
+      xhr.send(item.file);
+    });
+  }
+
+  async function startUpload() {
+    if (staging) return;
+    const identifier = $("identifier").value.trim();
+    if (!validId(identifier)) { setMsg($("startMsg"), "Invalid identifier.", "error"); return; }
+    if (!selectedFiles.length) { setMsg($("startMsg"), "Choose a folder first.", "error"); return; }
+    if (!state || !state.signed_in) { setMsg($("startMsg"), "Sign in first.", "error"); return; }
+
+    staging = true;
+    $("startBtn").disabled = true;
+    $("cancelBtn").disabled = false;
+    selectedFiles.length && $("retryBtn").classList.add("hidden");
+    $("progressCard").classList.remove("hidden");
+    $("itemLink").classList.add("hidden");
+    $("resultBox").classList.add("hidden");
+    $("barWrap").classList.remove("upload");
+    $("phase").textContent = "Preparing…";
+    $("pct").textContent = "0%";
+    $("barFill").style.width = "0%";
+    $("progressMsg").textContent = "";
+    $("cancelBtn").classList.add("hidden");
+    setMsg($("startMsg"), "", "");
+
+    // Only show log lines produced by this run.
+    try {
+      const snap = await api("/api/state?since=" + logCursor);
+      logCursor = snap.log_next || logCursor;
+    } catch (e) {}
+    logLines = [];
+    $("log").textContent = "";
+
+    try {
+      await api("/api/stage/reset", { method: "POST", json: { identifier } });
+      const totalBytes = selectedFiles.reduce((a, x) => a + x.file.size, 0);
+      let bytesSoFar = 0;
+      for (let i = 0; i < selectedFiles.length; i++) {
+        const item = selectedFiles[i];
+        await stageFile(item, identifier, i + 1, selectedFiles.length, bytesSoFar, totalBytes);
+        bytesSoFar += item.file.size;
+      }
+      const metadata = {};
+      const metaMap = { metaTitle: "title", metaDescription: "description", metaCreator: "creator", metaDate: "date", metaSubject: "subject", metaLanguage: "language" };
+      Object.keys(metaMap).forEach((elId) => {
+        const v = $(elId).value.trim();
+        if (v) metadata[metaMap[elId]] = v;
+      });
+      const res = await api("/api/upload", {
+        method: "POST",
+        json: {
+          identifier,
+          workers: parseInt($("workers").value, 10) || 1,
+          force: $("force").checked,
+          metadata
+        }
+      });
+      if (!res.ok) throw new Error(res.message || "Could not start the upload");
+      staging = false;
+      $("progressMsg").textContent = "Upload started — progress will appear below.";
+      pollOnce();
+    } catch (e) {
+      staging = false;
+      $("phase").textContent = "Stopped";
+      $("progressMsg").textContent = "";
+      $("resultBox").className = "bad";
+      $("resultBox").textContent = "⚠️ " + e.message;
+      $("resultBox").classList.remove("hidden");
+    }
+    refreshControls();
+  }
+
+  $("startBtn").addEventListener("click", startUpload);
+  $("retryBtn").addEventListener("click", startUpload);
+
+  $("cancelBtn").addEventListener("click", () => {
+    api("/api/cancel", { method: "POST", json: {} }).catch(() => {});
+    $("cancelBtn").disabled = true;
+    $("progressMsg").textContent = "Stopping after the current file…";
+  });
+
+  $("quitBtn").addEventListener("click", () => {
+    api("/api/shutdown", { method: "POST", json: {} }).catch(() => {});
+    $("serverDown").classList.remove("hidden");
+    $("serverDown").textContent = "Uploader stopped — you can close this tab.";
+    setTimeout(() => { try { window.close(); } catch (e) {} }, 300);
+  });
+
+  window.addEventListener("beforeunload", () => { if (pollTimer) clearTimeout(pollTimer); });
+
+  if (!token) {
+    $("serverDown").classList.remove("hidden");
+    $("serverDown").textContent = "Open this page through the link printed by bulk-upload.py --gui (it carries a one-time token).";
+  } else {
+    poll();
+  }
+})();
+</script>
+</body>
+</html>

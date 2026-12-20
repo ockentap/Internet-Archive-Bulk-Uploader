@@ -10,8 +10,8 @@ Upload a directory of files to an archive.org item, without re-uploading what is
 
 Check, in this order:
 
-1. `python3 --version` is 3.10 or newer.
-2. Credentials exist in `~/.config/internetarchive/ia.ini`. If not, the user runs `ia configure` once — **they** type their archive.org password, never you, and never in chat.
+1. `python3 --version` is 3.10 or newer (not needed for the prebuilt executable).
+2. Credentials: the tool handles the archive.org sign-in itself. On the first interactive run (CLI or GUI) it prompts for the user's archive.org email and password (password hidden) and saves the login the same way `ia configure` does, downloading the `ia` CLI into `~/.venvs/ia` first if missing. When `~/.config/internetarchive/ia.ini` already holds a login, no prompt appears. `--yes` runs never prompt: they need an existing `ia.ini` or `IA_ACCESS_KEY_ID` / `IA_SECRET_ACCESS_KEY`, and exit 1 if those are missing. **The user types their password — never you, never in chat, never via `ia configure --password`.**
 3. The identifier is valid: 5–101 characters, only `a-z A-Z 0-9 _ . -`, no spaces. The script offers a corrected suggestion if it is not.
 4. They understand that the upload is **public** as soon as it lands, and that the script never deletes anything afterwards.
 
@@ -19,10 +19,17 @@ Check, in this order:
 
 ## Running it
 
+Non-technical users: **the browser GUI** — `python3 bulk-upload.py --gui`, or the launcher
+(`start-gui.bat` / `start-gui.command` / `start-gui.sh`), or the standalone executable built from
+`packaging/` (opens the GUI directly). It serves a local page on `127.0.0.1` with a one-time token
+and opens the default browser: sign-in, identifier, native folder picker, optional metadata,
+progress, verification. On first use sign-in happens in the page (hidden password field).
+
 ```bash
-python3 bulk-upload.py                        # interactive: identifier, directory, options
+python3 bulk-upload.py --gui                   # browser GUI (Windows, macOS, Linux)
+python3 bulk-upload.py                        # text CLI: sign-in if needed, identifier, directory, options
 python3 bulk-upload.py my-item /path/files    # skip the menus, still asks about the IA sync
-python3 bulk-upload.py my-item /path --yes    # no questions at all (cron, unattended)
+python3 bulk-upload.py my-item /path --yes    # no questions at all (cron, unattended; needs saved credentials)
 python3 bulk-upload.py my-item /path --yes --workers 3   # 3 parallel uploads (1-5, default 1)
 ```
 

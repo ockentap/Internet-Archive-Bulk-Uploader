@@ -1,0 +1,38 @@
+name: Build executables
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact: IA-Bulk-Uploader-windows
+            path: dist/IA-Bulk-Uploader.exe
+          - os: ubuntu-latest
+            artifact: IA-Bulk-Uploader-linux
+            path: dist/IA-Bulk-Uploader
+          - os: macos-latest
+            artifact: IA-Bulk-Uploader-macos
+            path: dist/IA Bulk Uploader.app
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install PyInstaller
+        run: python -m pip install --upgrade pip pyinstaller
+      - name: Build
+        run: python packaging/build.py
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.path }}

@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Internet Archive Bulk Upload Script with Interactive UI
+Internet Archive Bulk Uploader
 
 Features:
     📁 Interactive directory selection with file browser
+    🌐 Local web GUI (`--gui`) for non-technical users (Windows, macOS, Linux)
     🏷️  Identifier management with colorful menu
     📊 Upload progress with statistics
     ✅ Verification with detailed reporting
@@ -14,14 +15,20 @@ Features:
 
 import os
 import hashlib
+import http.server
 import json
 import random
+import secrets
+import shutil
 import sqlite3
+import subprocess
 import sys
 import signal
 import threading
 import time
 import re
+import urllib.parse
+import webbrowser
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Any
@@ -33,7 +40,15 @@ from typing import Dict, List, Optional, Tuple, Any
 # This allows running the script without virtual environments or system installs
 SCRIPT_DIR = Path(os.path.abspath(__file__)).parent
 VENDOR_DIR = SCRIPT_DIR / "vendor"
-if VENDOR_DIR.exists():
+_FROZEN = getattr(sys, "frozen", False)
+if _FROZEN:
+    # Packaged executable: dependencies were bundled by PyInstaller.
+    _MEIPASS = Path(getattr(sys, "_MEIPASS", SCRIPT_DIR))
+    if (_MEIPASS / "vendor").exists():
+        sys.path.insert(0, str(_MEIPASS / "vendor"))
+    SCRIPT_DIR = _MEIPASS
+    VENDOR_DIR = _MEIPASS / "vendor"
+elif VENDOR_DIR.exists():
     sys.path.insert(0, str(VENDOR_DIR))
 else:
     print(f"⚠️  Vendor directory not found at: {VENDOR_DIR}")
@@ -56,6 +71,25 @@ CONFIG_DIR = Path.home() / ".config" / "internetarchive"
 IDENTIFIERS_FILE = CONFIG_DIR / "identifiers.json"
 METADATA_FILE = CONFIG_DIR / "metadata.json"
 UPLOAD_LOG_DB = CONFIG_DIR / "upload_log.db"
+
+# `ia` CLI bootstrap (works on Windows, macOS and Linux). Sign-in saves the
+# login with the same internetarchive.configure() call `ia configure` makes;
+# when the CLI is missing it is downloaded into a private virtualenv (never the
+# system Python), and linked into ~/.local/bin on POSIX.
+IA_VENV_DIR = Path.home() / ".venvs" / "ia"
+_IS_WINDOWS = os.name == "nt"
+
+
+def _ia_layout(windows: bool) -> Tuple[Path, Path, Optional[Path]]:
+    """Per-OS paths: (venv python, venv ia binary, local bin link or None)."""
+    bin_dir = IA_VENV_DIR / ("Scripts" if windows else "bin")
+    python = bin_dir / ("python.exe" if windows else "python")
+    ia_bin = bin_dir / ("ia.exe" if windows else "ia")
+    link = None if windows else Path.home() / ".local" / "bin" / "ia"
+    return python, ia_bin, link
+
+
+IA_VENV_PYTHON, IA_BIN_IN_VENV, IA_LOCAL_BIN = _ia_layout(_IS_WINDOWS)
 
 # Parallel upload workers. Default 1 = the historical sequential behaviour.
 # Throughput gains are sublinear (measured ~1.6-2x at 3 workers vs 1; 5 can be
@@ -107,8 +141,11 @@ def clamp_workers(raw: Any) -> int:
 
 # Non-interactive mode, used by scripts written by create_configured_script():
 #   python bulk-upload.py <identifier> <directory> --yes [--workers N]
+# Web GUI mode:
+#   python bulk-upload.py --gui
+_GUI_MODE = "--gui" in sys.argv[1:]
 _WORKERS_RAW, _ARGS_AFTER_WORKERS = _extract_workers(sys.argv[1:])
-_ARGS = [a for a in _ARGS_AFTER_WORKERS if a not in ("-y", "--yes")]
+_ARGS = [a for a in _ARGS_AFTER_WORKERS if a not in ("-y", "--yes", "--gui")]
 ASSUME_YES = any(a in ("-y", "--yes") for a in sys.argv[1:])
 CLI_WORKERS = clamp_workers(_WORKERS_RAW) if _WORKERS_RAW is not None else DEFAULT_WORKERS
 
@@ -189,6 +226,226 @@ def save_metadata(identifier: str, metadata: Dict[str, Any]):
     
     with open(METADATA_FILE, 'w', encoding='utf-8') as f:
         json.dump(all_metadata, f, indent=4, sort_keys=True)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# archive.org Credentials & `ia` CLI Bootstrap
+# ─────────────────────────────────────────────────────────────────────────────
+def load_ia_config_dict() -> Dict[str, Any]:
+    """Read the merged ia config (ia.ini + IA_* env vars) the library sees."""
+    try:
+        from internetarchive.config import get_config
+        cfg = get_config()
+        return cfg if isinstance(cfg, dict) else {}
+    except Exception:
+        return {}
+
+
+def credentials_configured() -> bool:
+    """True when IA S3 access+secret keys are available (ia.ini or env vars)."""
+    cfg = load_ia_config_dict()
+    s3 = cfg.get('s3', {}) if isinstance(cfg, dict) else {}
+    return bool(isinstance(s3, dict) and s3.get('access') and s3.get('secret'))
+
+
+def _credential_account_label() -> str:
+    """Non-secret label for the configured account (screenname, else masked key)."""
+    cfg = load_ia_config_dict()
+    if not isinstance(cfg, dict):
+        return ""
+    general = cfg.get('general') or {}
+    if isinstance(general, dict) and general.get('screenname'):
+        return str(general['screenname'])
+    s3 = cfg.get('s3') or {}
+    access = str(s3.get('access', '')) if isinstance(s3, dict) else ''
+    if len(access) >= 6:
+        return f"{access[:2]}…{access[-2:]}"
+    return "your account" if access else ""
+
+
+def _is_ia_candidate(path: Path) -> bool:
+    """Cross-platform check for an `ia` executable path."""
+    try:
+        if not path.is_file():
+            return False
+        if os.name == "nt":
+            return path.suffix.lower() in (".exe", ".bat", ".cmd", ".com")
+        return os.access(path, os.X_OK)
+    except OSError:
+        return False
+
+
+def find_ia_binary() -> Optional[str]:
+    """Locate the `ia` CLI: PATH first, then ~/.local/bin (POSIX) and the private venv."""
+    found = shutil.which("ia")
+    if found:
+        return found
+    candidates: List[Path] = [IA_BIN_IN_VENV]
+    if IA_LOCAL_BIN is not None:
+        candidates.insert(0, IA_LOCAL_BIN)
+    for candidate in candidates:
+        if _is_ia_candidate(candidate):
+            return str(candidate)
+    return None
+
+
+def ia_library_version() -> str:
+    """Version of the vendored internetarchive library (pinned for the install)."""
+    try:
+        import internetarchive
+        return getattr(internetarchive, "__version__", "") or "5.9.0"
+    except Exception:
+        return "5.9.0"
+
+
+def install_ia_cli() -> Optional[str]:
+    """Download the `ia` CLI into ~/.venvs/ia (Windows, macOS and Linux)."""
+    version = ia_library_version()
+    print("📥 'ia' CLI not found — downloading it (one-time setup)...")
+    try:
+        if not IA_VENV_PYTHON.exists():
+            print(f"   Creating virtualenv at {IA_VENV_DIR}...")
+            r = subprocess.run(
+                [sys.executable, "-m", "venv", str(IA_VENV_DIR)],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+            )
+            if r.returncode != 0:
+                detail = (r.stdout or '').strip().splitlines()
+                raise RuntimeError(detail[-1] if detail else f"venv exited {r.returncode}")
+        print(f"   Installing internetarchive=={version} with pip...")
+        r = subprocess.run(
+            [str(IA_VENV_PYTHON), "-m", "pip", "install", "--quiet",
+             "--disable-pip-version-check", f"internetarchive=={version}"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+        )
+        if r.returncode != 0:
+            detail = (r.stdout or '').strip().splitlines()
+            raise RuntimeError(detail[-1] if detail else f"pip exited {r.returncode}")
+        if not IA_BIN_IN_VENV.exists():
+            raise RuntimeError("pip finished but the ia binary was not created")
+        link = IA_LOCAL_BIN
+        if link is not None:
+            # POSIX convenience only: Windows uses the venv path directly.
+            try:
+                link.parent.mkdir(parents=True, exist_ok=True)
+                if link.exists() or link.is_symlink():
+                    try:
+                        link.unlink()
+                    except OSError:
+                        pass
+                os.symlink(str(IA_BIN_IN_VENV), str(link))
+            except OSError:
+                pass
+        print(f"✅ Installed 'ia' CLI: {IA_BIN_IN_VENV}")
+        return str(IA_BIN_IN_VENV)
+    except Exception as e:
+        print(f"⚠️  Could not download 'ia' CLI automatically: {e}")
+        print("   The login will still be saved through the bundled library.")
+        return None
+
+
+def configure_archive_account(email: str, password: str) -> Tuple[bool, str]:
+    """Download the `ia` CLI when it is missing, then save the login exactly the
+    way `ia configure` does: internetarchive.configure(email, password), which
+    writes the shared ia.ini the `ia` CLI and this script both read.
+
+    One code path on Windows, macOS and Linux: no pseudo-terminal, and the
+    password is passed to the library call — never on a command line, in the
+    environment, in shell history or in a log.
+    """
+    if find_ia_binary() is None:
+        install_ia_cli()  # best effort: saving the login still works without it
+    try:
+        import internetarchive
+        path = internetarchive.configure(email, password)
+        return True, f"Config saved to: {path}"
+    except Exception as e:
+        msg = str(e)
+        if password:
+            msg = msg.replace(password, "***")
+        return False, msg
+
+
+def ensure_credentials(interactive: bool = True) -> bool:
+    """Make sure archive.org credentials exist, prompting for a login if not.
+
+    Interactive runs ask for email + password (password hidden) and save them
+    the way `ia configure` does, downloading the `ia` CLI first when missing.
+    Runs with --yes never prompt: they need an existing ia.ini or
+    IA_ACCESS_KEY_ID / IA_SECRET_ACCESS_KEY.
+    """
+    if credentials_configured():
+        account = _credential_account_label()
+        print(f"✅ Signed in to archive.org as {account}")
+        return True
+
+    if not interactive:
+        print("\n❌ No archive.org login details found.")
+        print("   Run the script interactively once to sign in, or set")
+        print("   IA_ACCESS_KEY_ID / IA_SECRET_ACCESS_KEY environment variables.")
+        print(f"   (Login details are stored in {CONFIG_DIR / 'ia.ini'})")
+        return False
+
+    print("\n" + "=" * 60)
+    print("🔐  archive.org sign-in")
+    print("=" * 60)
+    print("No archive.org login details found yet.")
+    print("Enter your archive.org email and password once. The login is saved")
+    print("the same way `ia configure` saves it (the `ia` CLI is downloaded")
+    print("automatically if missing) and stored in ia.ini. The password is")
+    print("hidden and never put on a command line. Unattended (--yes) runs")
+    print("reuse the saved login.\n")
+
+    for attempt in range(1, 4):
+        try:
+            email = questionary.text(
+                "📧 Archive.org email address:",
+                qmark="✏️"
+            ).ask()
+            if email is None or quit_flag:
+                print("\n⚠️  Sign-in cancelled.")
+                return False
+            email = email.strip()
+            if not email:
+                print("⚠️  Email cannot be empty. Please try again.\n")
+                continue
+
+            password = questionary.password(
+                "🔒 Archive.org password (hidden):",
+                qmark="✏️"
+            ).ask()
+            if password is None or quit_flag:
+                print("\n⚠️  Sign-in cancelled.")
+                return False
+        except KeyboardInterrupt:
+            print("\n⚠️  Sign-in cancelled.")
+            return False
+
+        print("\n🔑  Signing in to archive.org...")
+        ok, message = configure_archive_account(email, password)
+        password = ""
+
+        if ok and credentials_configured():
+            account = _credential_account_label()
+            suffix = f" as {account}" if account else ""
+            print(f"✅ Signed in{suffix} — credentials saved for future runs.")
+            return True
+
+        print("❌ Sign-in failed.")
+        detail = (message or "").strip()
+        if detail:
+            lines = [ln for ln in detail.splitlines() if ln.strip()]
+            for ln in lines[-4:]:
+                print(f"   {ln}")
+        if ok:
+            print("   The login was accepted but ia.ini was not written; "
+                  "check the archive.org CLI setup and try again.")
+            return False
+        if attempt < 3:
+            print(f"   Please try again ({attempt}/3).\n")
+        else:
+            print("   Check your email and password, then run the script again.")
+    return False
 
 
 def get_default_metadata() -> Dict[str, Any]:
@@ -1449,19 +1706,494 @@ def create_configured_script(identifier: str, local_directory: str, workers: int
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Local Web GUI (`--gui`)
+# ─────────────────────────────────────────────────────────────────────────────
+GUI_HTML_FILE = SCRIPT_DIR / "gui.html"
+GUI_STAGING_ROOT = Path.home() / ".cache" / "ia-bulk-upload" / "gui_staging"
+
+
+def _gui_staging_dir(identifier: str) -> Path:
+    return GUI_STAGING_ROOT / identifier
+
+
+def _safe_relative_path(raw: str) -> Optional[Path]:
+    """Validate a path received from the browser; no traversal or drive letters."""
+    if not raw:
+        return None
+    raw = raw.replace("\\", "/").strip("/")
+    parts = [p for p in raw.split("/") if p and p != "."]
+    if not parts:
+        return None
+    for part in parts:
+        if part == ".." or ":" in part or "\x00" in part:
+            return None
+    return Path(*parts)
+
+
+class _GuiState:
+    """Shared state between the HTTP handlers and the upload thread."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.log: List[str] = []
+        self.log_base = 0
+        self.job: Dict[str, Any] = {
+            "running": False, "phase": "idle", "progress": 0.0, "message": "",
+            "identifier": "", "success": None, "files_total": 0, "files_done": 0,
+        }
+
+    def is_running(self) -> bool:
+        with self.lock:
+            return bool(self.job.get("running"))
+
+    def start_job(self, identifier: str) -> None:
+        with self.lock:
+            self.job = {
+                "running": True, "phase": "starting", "progress": 0.0,
+                "message": "Starting upload…", "identifier": identifier,
+                "success": None, "files_total": 0, "files_done": 0,
+            }
+
+    def finish_job(self, ok: bool) -> None:
+        with self.lock:
+            self.job["running"] = False
+            self.job["success"] = bool(ok)
+            self.job["phase"] = "done" if ok else "failed"
+            if ok:
+                self.job["progress"] = 1.0
+            self.job["message"] = ("Upload complete — all files verified."
+                                   if ok else "Finished with problems — check the log below.")
+            self.log.append("✅ Verification passed — upload complete." if ok
+                            else "⚠️ Upload finished with problems.")
+
+    def add_log(self, line: str) -> None:
+        with self.lock:
+            self.log.append(line)
+            if len(self.log) > 4000:
+                drop = len(self.log) - 3000
+                del self.log[:drop]
+                self.log_base += drop
+
+    def observe_line(self, line: str) -> None:
+        """Derive progress/phase from the uploader's human-readable output."""
+        with self.lock:
+            job = self.job
+            if not job.get("running"):
+                return
+            m = re.search(r"\[(\d+)/(\d+)\] Uploading", line)
+            if m:
+                i, n = int(m.group(1)), int(m.group(2))
+                job["phase"] = "upload"
+                job["files_total"] = n
+                job["files_done"] = max(0, i - 1)
+                job["progress"] = ((i - 1) / n) if n else 0.0
+                job["message"] = line.strip()
+                return
+            if "Upload successful" in line or "File already exists on IA" in line:
+                total = job.get("files_total") or 0
+                done = (job.get("files_done") or 0) + 1
+                if total:
+                    done = min(total, done)
+                    job["progress"] = done / total
+                job["files_done"] = done
+                job["message"] = line.strip()
+                return
+            if "Waiting for IA to index" in line:
+                job["phase"] = "indexing"
+                job["message"] = line.strip()
+                return
+            m = re.search(r"🔍 \[(\d+)/(\d+)\]", line)
+            if m:
+                i, n = int(m.group(1)), int(m.group(2))
+                job["phase"] = "verify"
+                job["files_total"] = n
+                job["files_done"] = i
+                job["progress"] = (i / n) if n else 0.0
+                job["message"] = line.strip()
+                return
+            if "Verification complete" in line:
+                job["message"] = line.strip()
+
+    def snapshot(self, since: int) -> Dict[str, Any]:
+        with self.lock:
+            total = self.log_base + len(self.log)
+            if since < self.log_base:
+                since = self.log_base
+            if since > total:
+                since = total
+            return {
+                "log": list(self.log[since - self.log_base:]),
+                "log_next": total,
+                "job": dict(self.job),
+            }
+
+
+class _GuiStdout:
+    """Capture the uploader's stdout into the GUI log and progress state."""
+
+    def __init__(self, state: _GuiState):
+        self.state = state
+        self.buf = ""
+
+    def write(self, s) -> int:
+        if not s:
+            return 0
+        if isinstance(s, bytes):
+            s = s.decode("utf-8", "replace")
+        self.buf += s
+        while "\n" in self.buf:
+            line, self.buf = self.buf.split("\n", 1)
+            self._emit(line)
+        return len(s)
+
+    def flush(self) -> None:
+        if self.buf.strip():
+            line, self.buf = self.buf, ""
+            self._emit(line)
+
+    def isatty(self) -> bool:
+        return False
+
+    def _emit(self, line: str) -> None:
+        line = line.replace("\r", "").rstrip()
+        if not line.strip():
+            return
+        self.state.add_log(line)
+        self.state.observe_line(line)
+
+
+class _GuiNullStderr:
+    """Swallow tqdm progress bars so they never spam the GUI or fail when stderr is None."""
+
+    def write(self, s) -> int:
+        return len(s) if s else 0
+
+    def flush(self) -> None:
+        pass
+
+    def isatty(self) -> bool:
+        return False
+
+
+def _gui_upload_worker(state: _GuiState, identifier: str, staging_dir: Path,
+                       workers: int, force: bool, metadata: Dict[str, Any]) -> None:
+    global quit_flag, ASSUME_YES
+    previous_assume = ASSUME_YES
+    ASSUME_YES = True
+    quit_flag = False
+    old_stdout, old_stderr = sys.stdout, sys.stderr
+    stream = _GuiStdout(state)
+    try:
+        sys.stdout = stream
+        sys.stderr = _GuiNullStderr()
+        ok = bool(process_upload(identifier, str(staging_dir),
+                                 force_upload=force, metadata=metadata,
+                                 workers=workers))
+    except BaseException as exc:
+        stream._emit(f"❌ Upload stopped: {exc}")
+        ok = False
+    finally:
+        try:
+            stream.flush()
+        except Exception:
+            pass
+        sys.stdout, sys.stderr = old_stdout, old_stderr
+        ASSUME_YES = previous_assume
+        shutil.rmtree(staging_dir, ignore_errors=True)
+        state.finish_job(ok)
+
+
+class _GuiServer(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, addr, handler, token: str):
+        super().__init__(addr, handler)
+        self.gui_token = token
+        self.gui_state = _GuiState()
+        self.html_bytes = b""
+
+
+class _GuiHandler(http.server.BaseHTTPRequestHandler):
+    server_version = "IABulkUploaderGUI/1.0"
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def _authorized(self) -> bool:
+        if self.client_address[0] not in ("127.0.0.1", "::1"):
+            return False
+        return self.headers.get("X-Gui-Token", "") == self.server.gui_token
+
+    def _send_json(self, obj: Dict[str, Any], status: int = 200) -> None:
+        body = json.dumps(obj).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except OSError:
+            pass
+
+    def _send_error_json(self, message: str, status: int = 400) -> None:
+        self._send_json({"ok": False, "error": message}, status)
+
+    def _read_json(self) -> Dict[str, Any]:
+        try:
+            length = int(self.headers.get("Content-Length", "0") or 0)
+        except ValueError:
+            length = 0
+        if length <= 0:
+            return {}
+        if length > 1024 * 1024:
+            raise ValueError("Request body too large")
+        raw = self.rfile.read(length)
+        try:
+            data = json.loads(raw.decode("utf-8") or "{}")
+        except Exception:
+            raise ValueError("Invalid JSON body")
+        return data if isinstance(data, dict) else {}
+
+    def do_GET(self):
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        if path in ("/", "/index.html"):
+            body = self.server.html_bytes
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            try:
+                self.wfile.write(body)
+            except OSError:
+                pass
+            return
+        if path == "/favicon.ico":
+            self.send_response(204)
+            self.end_headers()
+            return
+        if path == "/api/state":
+            if not self._authorized():
+                self._send_error_json("Forbidden", 403)
+                return
+            qs = urllib.parse.parse_qs(parsed.query)
+            try:
+                since = int((qs.get("since") or ["0"])[0])
+            except ValueError:
+                since = 0
+            snap = self.server.gui_state.snapshot(since)
+            snap["signed_in"] = credentials_configured()
+            snap["account"] = _credential_account_label()
+            try:
+                snap["saved_identifiers"] = sorted(load_identifiers().keys())
+            except Exception:
+                snap["saved_identifiers"] = []
+            snap["default_workers"] = DEFAULT_WORKERS
+            snap["max_workers"] = MAX_WORKERS
+            self._send_json(snap)
+            return
+        self._send_error_json("Not found", 404)
+
+    def do_POST(self):
+        global quit_flag
+        if self.client_address[0] not in ("127.0.0.1", "::1"):
+            self._send_error_json("Forbidden", 403)
+            return
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        if path != "/api/stage" and not self._authorized():
+            self._send_error_json("Forbidden", 403)
+            return
+
+        if path == "/api/login":
+            try:
+                data = self._read_json()
+            except ValueError as e:
+                self._send_error_json(str(e))
+                return
+            email = str(data.get("email", "")).strip()
+            password = str(data.get("password", ""))
+            if not email or not password:
+                self._send_json({"ok": False, "message": "Email and password are required."})
+                return
+            ok, message = configure_archive_account(email, password)
+            password = ""
+            if ok and credentials_configured():
+                self._send_json({"ok": True, "message": message,
+                                 "account": _credential_account_label()})
+            else:
+                self._send_json({"ok": False, "message": message or "Sign-in failed."})
+            return
+
+        if path == "/api/stage/reset":
+            try:
+                data = self._read_json()
+            except ValueError as e:
+                self._send_error_json(str(e))
+                return
+            identifier = str(data.get("identifier", "")).strip()
+            valid, err, _ = validate_identifier(identifier)
+            if not valid:
+                self._send_error_json(err or "Invalid identifier")
+                return
+            target = _gui_staging_dir(identifier)
+            shutil.rmtree(target, ignore_errors=True)
+            target.mkdir(parents=True, exist_ok=True)
+            self._send_json({"ok": True})
+            return
+
+        if path == "/api/stage":
+            if not self._authorized():
+                self._send_error_json("Forbidden", 403)
+                return
+            qs = urllib.parse.parse_qs(parsed.query)
+            identifier = (qs.get("identifier") or [""])[0]
+            rel = _safe_relative_path((qs.get("path") or [""])[0])
+            valid, err, _ = validate_identifier(identifier)
+            if not valid:
+                self._send_error_json(err or "Invalid identifier")
+                return
+            if rel is None:
+                self._send_error_json("Invalid file path")
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0") or 0)
+            except ValueError:
+                length = 0
+            if length < 0:
+                self._send_error_json("Invalid content length")
+                return
+            root = _gui_staging_dir(identifier)
+            root.mkdir(parents=True, exist_ok=True)
+            dest = (root / rel).resolve()
+            try:
+                dest.relative_to(root.resolve())
+            except ValueError:
+                self._send_error_json("Invalid file path")
+                return
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            remaining = length
+            try:
+                with open(dest, "wb") as f:
+                    while remaining > 0:
+                        chunk = self.rfile.read(min(remaining, 1024 * 1024))
+                        if not chunk:
+                            break
+                        f.write(chunk)
+                        remaining -= len(chunk)
+            except OSError as e:
+                self._send_error_json(f"Could not save file: {e}", 500)
+                return
+            self._send_json({"ok": True, "size": length})
+            return
+
+        if path == "/api/upload":
+            try:
+                data = self._read_json()
+            except ValueError as e:
+                self._send_error_json(str(e))
+                return
+            identifier = str(data.get("identifier", "")).strip()
+            valid, err, _ = validate_identifier(identifier)
+            if not valid:
+                self._send_error_json(err or "Invalid identifier")
+                return
+            state = self.server.gui_state
+            if state.is_running():
+                self._send_error_json("An upload is already running", 409)
+                return
+            staging_dir = _gui_staging_dir(identifier)
+            if not staging_dir.exists() or not any(staging_dir.rglob("*")):
+                self._send_error_json("No files received yet — choose a folder and try again.")
+                return
+            workers = clamp_workers(data.get("workers", DEFAULT_WORKERS))
+            force = bool(data.get("force"))
+            raw_meta = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
+            allowed = {"title", "description", "creator", "date", "subject", "language", "mediatype"}
+            metadata = {k: str(v).strip() for k, v in raw_meta.items()
+                        if k in allowed and str(v).strip()}
+            state.start_job(identifier)
+            threading.Thread(
+                target=_gui_upload_worker,
+                args=(state, identifier, staging_dir, workers, force, metadata),
+                daemon=True
+            ).start()
+            self._send_json({"ok": True})
+            return
+
+        if path == "/api/cancel":
+            quit_flag = True
+            self._send_json({"ok": True})
+            return
+
+        if path == "/api/shutdown":
+            self._send_json({"ok": True})
+            threading.Thread(target=self.server.shutdown, daemon=True).start()
+            return
+
+        self._send_error_json("Not found", 404)
+
+
+def run_gui(open_browser: bool = True, port: int = 0) -> int:
+    """Serve the local browser UI on 127.0.0.1 and open it in the default browser."""
+    if not GUI_HTML_FILE.exists():
+        print(f"❌ GUI page not found: {GUI_HTML_FILE}")
+        return 1
+    html_bytes = GUI_HTML_FILE.read_bytes()
+    token = secrets.token_urlsafe(24)
+    try:
+        server = _GuiServer(("127.0.0.1", port), _GuiHandler, token)
+    except OSError as e:
+        print(f"❌ Could not start the local server: {e}")
+        return 1
+    server.html_bytes = html_bytes
+    actual_port = server.server_address[1]
+    url = f"http://127.0.0.1:{actual_port}/?token={token}"
+    print("=" * 60, flush=True)
+    print("🌐  Internet Archive Bulk Uploader — browser UI", flush=True)
+    print("=" * 60, flush=True)
+    print(f"   Open: {url}", flush=True)
+    print("   Click Quit in the page (or close this window) when done.", flush=True)
+    if open_browser:
+        try:
+            webbrowser.open(url)
+        except Exception:
+            pass
+    try:
+        server.serve_forever(poll_interval=0.25)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    print("\n👋 Uploader stopped.")
+    return 0
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Main Entry Point
 # ─────────────────────────────────────────────────────────────────────────────
 def main():
     """Main entry point."""
     global quit_flag
+    if _GUI_MODE or (_FROZEN and not _ARGS and not ASSUME_YES):
+        sys.exit(run_gui())
     force_upload = False
     metadata = {}
     workers = DEFAULT_WORKERS
 
     try:
         print("\n" + "=" * 60)
-        print("📦  Internet Archive Bulk Upload Script")
+        print("📦  Internet Archive Bulk Uploader")
         print("=" * 60)
+
+        # Sign in once: prompts for archive.org email/password when no stored
+        # login exists and asks for a login if not configured.
+        if not ensure_credentials(interactive=not ASSUME_YES):
+            print("\n👋 Goodbye!\n")
+            sys.exit(1)
 
         # Check for command-line arguments
         if len(_ARGS) >= 2:
