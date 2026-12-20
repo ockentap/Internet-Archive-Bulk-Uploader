@@ -53,7 +53,9 @@ When the user is at the keyboard, let them answer the prompts; use `--yes` only 
 - **Slow even with `--workers N`** — gains are sublinear (measured ~1.6–2× at 3 workers vs 1 on 2 MiB files; 5 can be slower than 3). Workers mainly help many small files, where per-file overhead overlaps. Do not raise `MAX_WORKERS` to push harder.
 - **`MISSING` right after `Upload successful`** — index lag. Re-run; if the files appear, nothing was wrong.
 - **`MISMATCH`** — the local file differs from the remote one (edited after upload, or a truncated transfer). Re-run with the force option, or delete that file and upload it again.
-- **401 / 403 during upload** — wrong or missing credentials, or the identifier belongs to another account. The user re-runs `ia configure`; never ask for the password in chat.
+- **401 / 403 during upload** — wrong or expired stored login, or the identifier belongs to another account. Update the login: remove `~/.config/internetarchive/ia.ini` and re-run interactively (CLI or GUI) so it prompts to sign in again, or run `ia configure`; never ask for the password in chat.
+- **`No archive.org login details found`** on a `--yes` run — expected: `--yes` never prompts. Run interactively once (CLI or GUI) to sign in and save `ia.ini`, or export `IA_ACCESS_KEY_ID` / `IA_SECRET_ACCESS_KEY`.
+- **GUI page did not open / browser tab closed** — the local server keeps running; re-open the printed `http://127.0.0.1:<port>/?token=…` URL, or stop the app and start again. The token is required for every API call (`X-Gui-Token` header); never share that URL with anyone else.
 - **Interrupted with Ctrl+C** — safe. Re-running resumes from the SQLite log.
 - **`No files found in '<dir>'`** — empty, wrong, or unreadable directory. Check the path and permissions.
 - **Uploaded but the item looks empty on the website** — index lag again; confirm via `https://archive.org/metadata/<identifier>`.
@@ -64,7 +66,7 @@ When the user is at the keyboard, let them answer the prompts; use `--yes` only 
 - Do not claim success from the `Upload successful` lines alone — wait for the verification summary and the exit code.
 - Do not force-upload to "fix" a mismatch before ruling out index lag.
 - Do not delete files or items unless the user asked. Item deletion is web-UI only (`My uploads → item → Delete`).
-- Metadata is collected and sent **only in interactive runs**. If the item needs a title or description, the first upload must be interactive; `--yes` and argument-only runs send none.
+- Metadata is collected and sent **only in interactive runs** (CLI prompts or the GUI's optional details form). If the item needs a title or description, the first upload must be interactive or use the GUI; `--yes` and argument-only runs send none.
 
 ## Wrapping up
 
@@ -94,8 +96,10 @@ That way the only item that exists is the one the user wanted, and it holds exac
 
 ## If you are changing the script instead
 
-- `bulk-upload.py` is the only source file; `vendor/` is generated — never edit it by hand.
+- `bulk-upload.py` and `gui.html` are the source files; `vendor/` is generated — never edit it by hand.
 - A PUT returns 200 before the file is listed, so anything that reads the item back must poll (`wait_for_ia_index`).
 - Keep these: force upload skips the IA sync; verification decides the exit code; `--yes` stays prompt-free; the launcher stays a `runpy` wrapper; workers stay clamped to 1..`MAX_WORKERS` with default 1.
 - Parallel path: each worker builds its own `get_item()` session (no shared requests state), SQLite writes stay behind `_UPLOAD_LOG_LOCK`, and one shared tqdm bar is fed under a lock. The `workers == 1` path is the original sequential loop — keep it untouched unless the task is about it.
-- Check a change with `python3 -m py_compile bulk-upload.py` plus an offline harness that stubs `questionary` and `fetch_ia_files` (no credentials, no network).
+- GUI: `gui.html` is the page served by `bulk-upload.py --gui`/the frozen exe on `127.0.0.1` (random port, token in URL + `X-Gui-Token` header; reject non-loopback and wrong token). Browser files stream to `~/.cache/ia-bulk-upload/gui_staging/<identifier>` (`/api/stage`, validated against traversal), then `process_upload()` runs in a thread with stdout captured into the log/state (stderr swallowed so tqdm never hits `None` in a windowless exe); staging is cleaned after the run. Frozen exe with no args launches the GUI.
+- Sign-in flow: `ensure_credentials()` once at startup in CLI `main()`, and `/api/login` in the GUI. Interactive prompts use `questionary.password`; the login is written by calling `internetarchive.configure(email, password)` directly — the exact call `ia configure` makes, one code path on Windows/macOS/Linux, no pty, password never in argv/env/history/logs (errors are scrubbed of it). Missing `ia` is downloaded into `~/.venvs/ia` (pinned to the vendored version; `_ia_layout()` picks `Scripts/python.exe`+`Scripts/ia.exe` on Windows vs `bin/python`+`bin/ia` + `~/.local/bin` symlink on POSIX); download failure is non-fatal. `--yes` must never prompt and must exit non-zero with instructions when credentials are missing.
+- Packaging: `packaging/ia-bulk-uploader.spec` + `packaging/build.py` (PyInstaller per OS; CI matrix builds artifacts on tags), launchers `start-gui.bat/.command/.sh`. Test GUI offline with the harness (stubbed `configure` and `process_upload`, real localhost server) and check `gui.html` JS with `node --check`.
